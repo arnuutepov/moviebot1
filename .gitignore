@@ -1,0 +1,121 @@
+import asyncio
+import os
+import logging
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command
+from aiogram.fsm.state import State, StatesGroup, FSMContext
+from db import init_db, add_account, get_all_accounts
+from video_utils import uniqueize_video
+from tiktok_uploader import upload_tiktok
+
+# ==========================================
+# ⚙️ НАСТРОЙКИ (ЗАПОЛНИ ЭТО!)
+# ==========================================
+TOKEN = "8244320637:AAH6MImHtml2h1b9gkALVfTK3XrFx1-cQW4"
+
+# Путь к папке профиля Chrome (где ты уже залогинен в TikTok)
+# Пример для Windows: r"C:\Users\Admin\AppData\Local\Google\Chrome\User Data"
+CHROME_PROFILE = "/home/codrng/.config/google-chrome"
+CHROME_PROFILE = os.path.expanduser("~/.config/google-chrome") 
+# ==========================================
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=TOKEN)
+dp = Dispatcher()
+
+class Form(StatesGroup):
+    waiting_for_account = State()
+    waiting_for_video = State()
+    waiting_for_caption = State()
+
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+    kb = [
+        [types.KeyboardButton(text="➕ Добавить аккаунт"), types.KeyboardButton(text="📋 Аккаунты")],
+        [types.KeyboardButton(text="🎬 Залить видео в TikTok")]
+    ]
+    keyboard = types.ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+    await message.answer("👋 Панель управления УБТ Трафиком", reply_markup=keyboard)
+
+# --- Добавление аккаунтов (База) ---
+@dp.message(F.text == "➕ Добавить аккаунт")
+async def add_acc_start(message: types.Message, state: FSMContext):
+    await message.answer("Формат: Platform|Login|Pass|Proxy")
+    await state.set_state(Form.waiting_for_account)
+
+@dp.message(Form.waiting_for_account)
+async def process_account(message: types.Message, state: FSMContext):
+    try:
+        d = message.text.split('|')
+        await add_account(d[0], d[1], d[2], d[3])
+        await message.answer("✅ Сохранено")
+    except:
+        await message.answer("❌ Ошибка формата")
+    await state.clear()
+
+@dp.message(F.text == "📋 Аккаунты")
+async def list_accs(message: types.Message):
+    accs = await get_all_accounts()
+    await message.answer(f"Аккаунтов в базе: {len(accs)}")
+
+# --- Загрузка Видео ---
+@dp.message(F.text == "🎬 Залить видео в TikTok")
+async def upload_start(message: types.Message, state: FSMContext):
+    await message.answer("1. Пришли мне видео файл (MP4)")
+    await state.set_state(Form.waiting_for_video)
+
+@dp.message(Form.waiting_for_video, F.video)
+async def process_video(message: types.Message, state: FSMContext):
+    # Сохраняем file_id и переходим к вводу текста
+    await state.update_data(video_file_id=message.video.file_id, unique_id=message.video.file_unique_id)
+    await message.answer("2. Напиши текст для описания (и код фильма):")
+    await state.set_state(Form.waiting_for_caption)
+
+@dp.message(Form.waiting_for_caption)
+async def process_caption_and_upload(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    caption_text = message.text
+    video_file_id = data['video_file_id']
+    
+    # Скачивание
+    file = await bot.get_file(video_file_id)
+    input_path = f"downloads/raw_{data['unique_id']}.mp4"
+    output_path = f"processed/ready_{data['unique_id']}.mp4"
+    
+    await message.answer("⏳ Скачиваю видео...")
+    await bot.download_file(file.file_path, input_path)
+    
+    # Уникализация
+    await message.answer("⚙️ Уникализирую (отзеркаливание, шумы)...")
+    loop = asyncio.get_event_loop()
+    # Текст на видео берем из описания (первые 10 символов для примера)
+    overlay_text = caption_text[:15] 
+    
+    u_result = await loop.run_in_executor(None, uniqueize_video, input_path, output_path, overlay_text)
+    
+    if not u_result:
+        await message.answer("❌ Ошибка FFmpeg. Проверь установку.")
+        await state.clear()
+        return
+
+    # Загрузка в TikTok
+    await message.answer(f"🚀 Запускаю браузер Chrome и гружу в TikTok...\nПрофиль: {CHROME_PROFILE}")
+    
+    upload_result = await loop.run_in_executor(None, upload_tiktok, output_path, caption_text, CHROME_PROFILE)
+    
+    if upload_result:
+        await message.answer("✅ ВИДЕО ОПУБЛИКОВАНО!")
+    else:
+        await message.answer("❌ Не удалось опубликовать (ошибка браузера).")
+    
+    await state.clear()
+
+async def main():
+    if not os.path.exists('downloads'): os.makedirs('downloads')
+    if not os.path.exists('processed'): os.makedirs('processed')
+    await init_db()
+    print("🤖 Бот запущен!")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
